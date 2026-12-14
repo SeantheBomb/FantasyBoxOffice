@@ -9,7 +9,7 @@
 // Shares logic with the Pages Functions in ../../functions/api via relative imports.
 
 import { refreshMovies, rollStatuses } from "../../functions/api/_tmdb.js";
-import { refreshDailies, backfillDailies } from "../../functions/api/_boxoffice.js";
+import { refreshDailies, backfillDailies, reconcileReleaseDates } from "../../functions/api/_boxoffice.js";
 import { settleExpiredAuctions, markAndFindClosingSoonAuctions } from "../../functions/api/_settlement.js";
 import { postAuctionSettled, postAuctionClosingSoon } from "../../functions/api/_discord.js";
 import { bootstrapSchema } from "../../functions/api/_schema.js";
@@ -93,9 +93,29 @@ async function runMoviesRefresh(env) {
     from: SEASON_FROM,
     to: SEASON_TO,
   });
-  await rollStatuses(env.DB);
+  const reconciled = await reconcileReleaseDates({ db: env.DB });
+  const { demoted } = await rollStatuses(env.DB);
+  await announceMovieCorrections(env, { dateChanges: reconciled.changed, demoted });
   const delays = await checkWeekendMovieDelays(env);
-  return { upserted, delays };
+  return { upserted, reconciled, demoted, delays };
+}
+
+// A moved release date or a movie pulled back to unreleased changes the
+// standings, so tell the league.
+async function announceMovieCorrections(env, { dateChanges = [], demoted = [] }) {
+  if (!env.DISCORD_WEBHOOK_URL) return;
+  const fmt = (iso) => new Date(iso + "T12:00:00Z").toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
+  const lines = [
+    ...dateChanges.map((c) => `📅 **${c.title}** never opened on ${fmt(c.from)} — Box Office Mojo now lists **${fmt(c.to)}**. Release date updated.`),
+    ...demoted.map((d) => `⏳ **${d.title}** was marked released but is not out until **${fmt(d.release_date)}**. Moved back to unreleased.`),
+  ];
+  for (const content of lines) {
+    await fetch(env.DISCORD_WEBHOOK_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content }),
+    }).catch(() => {});
+  }
 }
 
 // After each TMDB refresh, find upcoming weekend_movies whose release_date has
@@ -143,6 +163,7 @@ async function checkWeekendMovieDelays(env) {
 async function runDailiesRefresh(env) {
   if (!env.TMDB_TOKEN) return { error: "TMDB_TOKEN missing" };
   const dailies = await refreshDailies({ db: env.DB, token: env.TMDB_TOKEN });
+  await announceMovieCorrections(env, { demoted: dailies.demoted });
   // Monday's standings job settles last weekend; this retries older showdowns
   // still waiting on BOM numbers.
   const showdowns = await runShowdownSettlement(env, { fromDays: 10, toDays: 4 });

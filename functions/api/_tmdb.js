@@ -273,10 +273,35 @@ export async function refreshNewReleaseBudgets({ db, token }) {
 }
 
 // Roll movie statuses:
+//   released   → unreleased when release_date moved past today (a delay) and no
+//                revenue was ever recorded — the revenue guard keeps a TMDB date
+//                glitch from reverting a movie that really opened
 //   unreleased → released  when release_date <= today
 //   released   → complete  when no new BOM data for 7+ days (movie out of theaters)
 export async function rollStatuses(db) {
   const today = new Date().toISOString().slice(0, 10);
+  const { results: demoted } = await db
+    .prepare(
+      `SELECT tmdb_id, title, release_date FROM movies
+         WHERE status = 'released' AND release_date > ?
+           AND NOT EXISTS (
+             SELECT 1 FROM dailies d WHERE d.tmdb_id = movies.tmdb_id AND d.domestic_revenue > 0
+           )`
+    )
+    .bind(today)
+    .all();
+  if (demoted?.length) {
+    await db
+      .prepare(
+        `UPDATE movies SET status = 'unreleased'
+           WHERE status = 'released' AND release_date > ?
+             AND NOT EXISTS (
+               SELECT 1 FROM dailies d WHERE d.tmdb_id = movies.tmdb_id AND d.domestic_revenue > 0
+             )`
+      )
+      .bind(today)
+      .run();
+  }
   await db
     .prepare(
       `UPDATE movies SET status = 'released'
@@ -298,5 +323,5 @@ export async function rollStatuses(db) {
     )
     .run();
 
-  return { markedComplete: meta?.changes || 0 };
+  return { markedComplete: meta?.changes || 0, demoted: demoted || [] };
 }

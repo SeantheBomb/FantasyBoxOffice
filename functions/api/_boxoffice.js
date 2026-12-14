@@ -287,8 +287,56 @@ export async function refreshDailies({ db, token }) {
     await sleep(1000);
   }
 
-  const { markedComplete } = await rollStatuses(db);
-  return { updated, noData, failed, checked: results?.length || 0, failures: failures.slice(0, 5), markedComplete };
+  const { markedComplete, demoted } = await rollStatuses(db);
+  return { updated, noData, failed, checked: results?.length || 0, failures: failures.slice(0, 5), markedComplete, demoted };
+}
+
+const MONTHS = { Jan: "01", Feb: "02", Mar: "03", Apr: "04", May: "05", Jun: "06", Jul: "07", Aug: "08", Sep: "09", Oct: "10", Nov: "11", Dec: "12" };
+
+// BOM's title-page "Earliest Release Date" banner, e.g. "Wed Dec 23, 2026".
+export function parseEarliestReleaseDate(html) {
+  const m = html && html.match(/Earliest Release Date<\/span>[\s\S]{0,200}?>\w{3} (\w{3}) (\d{1,2}), (\d{4})</);
+  if (!m || !MONTHS[m[1]]) return null;
+  return `${m[3]}-${MONTHS[m[1]]}-${m[2].padStart(2, "0")}`;
+}
+
+// A tracked movie marked released with no revenue 3+ days past its release
+// date probably slipped. Cross-check BOM and move release_date later when BOM
+// says so. Only delays are applied: BOM's earliest date can include previews,
+// so an earlier BOM date is not evidence of anything.
+export async function reconcileReleaseDates({ db, limit = 10 }) {
+  const { results } = await db
+    .prepare(
+      `SELECT m.tmdb_id, m.title, m.bom_slug, m.release_date FROM movies m
+         WHERE m.status = 'released'
+           AND m.bom_slug IS NOT NULL
+           AND m.release_date <= date('now', '-3 days')
+           AND (
+             EXISTS (SELECT 1 FROM owned_movies o WHERE o.tmdb_id = m.tmdb_id AND o.is_void = 0)
+             OR EXISTS (SELECT 1 FROM weekend_movies wm WHERE wm.tmdb_id = m.tmdb_id AND wm.weekend_date >= date('now', '-10 days'))
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM dailies d WHERE d.tmdb_id = m.tmdb_id AND d.domestic_revenue > 0
+           )
+         LIMIT ?`
+    )
+    .bind(limit)
+    .all();
+
+  const changed = [];
+  for (const row of results || []) {
+    try {
+      const bomDate = parseEarliestReleaseDate(await fetchBomPage(row.bom_slug));
+      if (bomDate && bomDate > row.release_date) {
+        await db.prepare(`UPDATE movies SET release_date = ? WHERE tmdb_id = ?`).bind(bomDate, row.tmdb_id).run();
+        changed.push({ tmdb_id: row.tmdb_id, title: row.title, from: row.release_date, to: bomDate });
+      }
+    } catch {
+      continue;
+    }
+    await sleep(1000);
+  }
+  return { checked: results?.length || 0, changed };
 }
 
 function sleep(ms) {
