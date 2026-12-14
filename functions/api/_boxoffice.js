@@ -27,29 +27,27 @@ export async function fetchBomPage(slug) {
   return res.text();
 }
 
-// Parse the domestic total gross from a BOM title page. BOM's performance
-// summary section has the shape:
-//   <div class="a-section a-spacing-none mojo-performance-summary-table">
-//     ...Domestic<span class="money">$123,456,789</span>...
-// The fallback path matches any money span shortly after the word "Domestic".
+// Parse the domestic total gross from a BOM title page. The summary block
+// lists "Domestic 49.0%" with no dollar figure, followed by "Opening Weekend
+// (domestic) $X" — so a "first $ after Domestic" match returns the opening
+// weekend. Anchor on the hero total / region bar, which carry the real total.
 export function parseDomesticFromHtml(html) {
   if (!html) return null;
+  const toNum = (s) => {
+    const n = Number(s.replace(/,/g, ""));
+    return Number.isFinite(n) ? n : null;
+  };
+  const hero = html.match(/mojo-hero-total-domestic[\s\S]{0,300}?class="money[^"]*">\$([\d,]+)/);
+  if (hero) return toNum(hero[1]);
+  const bar = html.match(/data-heading="Domestic"[^>]*?data-gross="\$([\d,]+)"/);
+  if (bar) return toNum(bar[1]);
   const perfIdx = html.indexOf("mojo-performance-summary-table");
   if (perfIdx !== -1) {
     const slice = html.slice(perfIdx, perfIdx + 4000);
-    const m = slice.match(/Domestic[\s\S]{0,400}?\$([\d,]+)/);
-    if (m) {
-      const n = Number(m[1].replace(/,/g, ""));
-      if (Number.isFinite(n)) return n;
-    }
+    const m = slice.match(/Domestic(?:(?!Opening)[\s\S]){0,400}?\$([\d,]+)/);
+    if (m) return toNum(m[1]);
   }
-  const domIdx = html.indexOf("Domestic");
-  if (domIdx === -1) return null;
-  const slice = html.slice(domIdx, domIdx + 2000);
-  const m = slice.match(/\$([\d,]+)/);
-  if (!m) return null;
-  const n = Number(m[1].replace(/,/g, ""));
-  return Number.isFinite(n) ? n : null;
+  return null;
 }
 
 export async function scrapeDomestic(slug) {
@@ -252,7 +250,17 @@ export async function refreshDailies({ db, token }) {
     }
     try {
       const { revenue, noData: pageHasNoData } = await scrapeDomestic(slug);
-      if (revenue != null) {
+      const prev = revenue != null
+        ? await db
+            .prepare(`SELECT MAX(domestic_revenue) AS m FROM dailies WHERE tmdb_id = ? AND date < ?`)
+            .bind(row.tmdb_id, today)
+            .first()
+        : null;
+      if (revenue != null && prev?.m != null && revenue < prev.m) {
+        // Cumulative gross never decreases; a lower value is a bad parse.
+        failed += 1;
+        failures.push({ tmdb_id: row.tmdb_id, title: row.title, slug, reason: "regressed", revenue, prev: prev.m });
+      } else if (revenue != null) {
         await db
           .prepare(
             `INSERT INTO dailies (tmdb_id, date, domestic_revenue, source, scraped_at)
